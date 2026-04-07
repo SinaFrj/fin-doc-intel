@@ -1,0 +1,146 @@
+# Azure Pipelines CI/CD — FinDocIntel
+# Triggered on push to main; deploys to Azure Container Apps.
+#
+# Required pipeline variables (set in Azure DevOps Library):
+#   ACR_LOGIN_SERVER, ACR_USERNAME, ACR_PASSWORD
+#   AZURE_SUBSCRIPTION_ID, AZURE_RESOURCE_GROUP
+#   CONTAINER_APP_NAME, CONTAINER_APP_ENV
+#   SNOWFLAKE_ACCOUNT, SNOWFLAKE_USER, SNOWFLAKE_PASSWORD
+
+trigger:
+  branches:
+    include:
+      - main
+  paths:
+    exclude:
+      - "*.md"
+      - "notebooks/**"
+
+pr:
+  branches:
+    include:
+      - main
+
+variables:
+  IMAGE_NAME: fin-doc-intel
+  TAG: $(Build.BuildId)
+
+stages:
+
+# ── Stage 1: CI ─────────────────────────────────────────────────────────────
+- stage: CI
+  displayName: "Lint · Test · Build"
+  jobs:
+
+  - job: Test
+    displayName: "Unit & Integration Tests"
+    pool:
+      vmImage: ubuntu-latest
+    steps:
+
+    - task: UsePythonVersion@0
+      inputs:
+        versionSpec: "3.11"
+
+    - script: |
+        pip install --upgrade pip
+        pip install -r requirements.txt
+      displayName: Install dependencies
+
+    - script: |
+        pip install ruff
+        ruff check . --select E,F,W --ignore E501
+      displayName: Lint (ruff)
+
+    - script: |
+        pytest tests/ -v --tb=short \
+          --junitxml=$(Build.ArtifactStagingDirectory)/test-results.xml \
+          -m "not integration"
+      displayName: Run unit tests
+      env:
+        SNOWFLAKE_ACCOUNT: dummy
+        SNOWFLAKE_USER: dummy
+        SNOWFLAKE_PASSWORD: dummy
+
+    - task: PublishTestResults@2
+      inputs:
+        testResultsFormat: JUnit
+        testResultsFiles: "$(Build.ArtifactStagingDirectory)/test-results.xml"
+      condition: always()
+
+  - job: BuildImage
+    displayName: "Build & Push Docker Image"
+    dependsOn: Test
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+    pool:
+      vmImage: ubuntu-latest
+    steps:
+
+    - task: Docker@2
+      displayName: Build image
+      inputs:
+        command: build
+        dockerfile: Dockerfile
+        arguments: "--target runtime --build-arg BUILD_ID=$(TAG)"
+        tags: |
+          $(ACR_LOGIN_SERVER)/$(IMAGE_NAME):$(TAG)
+          $(ACR_LOGIN_SERVER)/$(IMAGE_NAME):latest
+
+    - task: Docker@2
+      displayName: Push to ACR
+      inputs:
+        command: push
+        containerRegistry: "acr-service-connection"
+        repository: $(IMAGE_NAME)
+        tags: |
+          $(TAG)
+          latest
+
+
+# ── Stage 2: Deploy ──────────────────────────────────────────────────────────
+- stage: Deploy
+  displayName: "Deploy to Azure Container Apps"
+  dependsOn: CI
+  condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+  jobs:
+
+  - deployment: DeployAPI
+    displayName: "Roll out new revision"
+    environment: production
+    pool:
+      vmImage: ubuntu-latest
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+
+          - task: AzureCLI@2
+            displayName: Deploy container revision
+            inputs:
+              azureSubscription: "azure-service-connection"
+              scriptType: bash
+              scriptLocation: inlineScript
+              inlineScript: |
+                az containerapp update \
+                  --name $(CONTAINER_APP_NAME) \
+                  --resource-group $(AZURE_RESOURCE_GROUP) \
+                  --image $(ACR_LOGIN_SERVER)/$(IMAGE_NAME):$(TAG) \
+                  --set-env-vars \
+                    SNOWFLAKE_ACCOUNT=$(SNOWFLAKE_ACCOUNT) \
+                    SNOWFLAKE_USER=$(SNOWFLAKE_USER) \
+                    SNOWFLAKE_PASSWORD=$(SNOWFLAKE_PASSWORD)
+
+          - task: AzureCLI@2
+            displayName: Smoke test health endpoint
+            inputs:
+              azureSubscription: "azure-service-connection"
+              scriptType: bash
+              scriptLocation: inlineScript
+              inlineScript: |
+                FQDN=$(az containerapp show \
+                  --name $(CONTAINER_APP_NAME) \
+                  --resource-group $(AZURE_RESOURCE_GROUP) \
+                  --query properties.configuration.ingress.fqdn -o tsv)
+                STATUS=$(curl -s -o /dev/null -w "%{http_code}" https://$FQDN/health)
+                echo "Health check status: $STATUS"
+                [ "$STATUS" = "200" ] || exit 1
